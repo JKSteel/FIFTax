@@ -132,7 +132,9 @@ def quick_sales(fif: pd.DataFrame, ledger: pd.DataFrame, dated: pd.DataFrame) ->
         acquired_otherwise = h["units_ca_in"] > 0 or h["units_sold"] > h["open_units"] + h["units_bought"] + 1e-6
         if acquired_otherwise and h["units_sold"] > 0:
             notes.append(f"{h['ticker']}: shares acquired other than by purchase (e.g. spin-off) and sold "
-                         "in the year; any quick sale on them is not modelled - check by hand.")
+                         "in the year. A spin-off is not a share reorganisation (YA 1), so this is a quick sale "
+                         "of shares acquired for no expenditure: peak holding amount 0, but its gain adds to "
+                         "the total gain if other FIFs have quick sales this year - not modelled, check by hand.")
         if h["units_bought"] <= 0 or h["units_sold"] <= 0:
             continue
         if h["units_split_adj"] != 0:
