@@ -5,7 +5,8 @@ Reads Sharesies annual reports and RBNZ daily exchange rates, then works
 through the steps below for one tax year (1 April - 31 March). Every
 intermediate table goes into an Excel workbook in tax/ for the records.
 
-    1. Load inputs        broker reports for this and all earlier years, RBNZ rates
+    1. Load inputs        broker reports for this and all earlier years, RBNZ rates,
+                          dated dividend payments (wallet report)
     2. Classify           which holdings are FIF interests (broker flag + your decisions)
     3. Threshold          do the FIF rules apply? (cost of FIF interests > $50k at any time)
     4. Value              FIF holdings, trades, dividends and withholding in NZD
@@ -30,7 +31,8 @@ from fif.classify import classify, load_decisions
 from fif.config import (OUTPUT_DIR, RBNZ_FILE, TAX_BRACKETS, THRESHOLD_NZD, TREATY_WHT_RATE,
                         InputError)
 from fif.ledger import build_ledger
-from fif.methods import MethodResult, QuickSaleResult, add_dividends, cv, fdr, quick_sales, value_holdings
+from fif.methods import (MethodResult, QuickSaleResult, add_dividends, cv, dividend_payments, fdr,
+                         quick_sales, value_holdings)
 from fif.rates import RbnzRates
 from fif.sharesies import available_years, load_year
 from fif.tax import TaxResult, assess
@@ -46,6 +48,7 @@ class YearResult:
     threshold: ThresholdResult
     fif: pd.DataFrame               # valued FIF holdings
     ledger: pd.DataFrame
+    dividends: pd.DataFrame         # dated dividend payments with gross NZD
     quick_sale: QuickSaleResult
     fdr: MethodResult
     cv: MethodResult
@@ -89,7 +92,9 @@ def run(year: int, other_income: float, other_fif_cost: float = 0.0, regime: str
         if y == year:
             checks += data.checks
             sources += data.sources
+            payments = data.payments
     holdings, ledger = history[year]
+    dated = dividend_payments(holdings, payments, rates)
 
     # --- 3. Threshold -----------------------------------------------------
     threshold = cost_history(history, year, other_fif_cost)
@@ -102,13 +107,13 @@ def run(year: int, other_income: float, other_fif_cost: float = 0.0, regime: str
         reason = "Set by --regime"
 
     # --- 4. Value FIF holdings in NZD ---------------------------------------
-    fif = value_holdings(holdings, ledger, rates, year)
+    fif = value_holdings(holdings, ledger, dated, rates, year)
     for _, h in fif[(fif["units_ca_in"] > 0) | (fif["units_ca_out"] > 0)].iterrows():
         checks.append(f"{h['ticker']}: corporate action (+{h['units_ca_in']:.6f} / -{h['units_ca_out']:.6f} "
                       "units) - check its cost and treatment by hand.")
 
     # --- 5. FDR -------------------------------------------------------------
-    qs = quick_sales(fif, ledger)
+    qs = quick_sales(fif, ledger, dated)
     checks += qs.notes
     fdr_result = fdr(fif, qs)
 
@@ -126,17 +131,25 @@ def run(year: int, other_income: float, other_fif_cost: float = 0.0, regime: str
 
     # Foreign holdings outside the FIF rules (e.g. exempt ASX companies) still
     # pay taxable foreign dividends.
-    other_foreign = add_dividends(holdings[~holdings["is_fif"] & (holdings["currency"] != "NZD")], rates, year)
+    other_foreign = add_dividends(holdings[~holdings["is_fif"] & (holdings["currency"] != "NZD")], dated, rates, year)
     overseas = pd.concat([
         fif.assign(treatment=f"FIF ({method})", income_nzd=fif_per_holding),
         other_foreign.assign(treatment="Non-FIF foreign dividends", income_nzd=other_foreign["dividends_nzd"]),
     ], ignore_index=True)
 
+    for _, h in overseas[(overseas["dividend_fx"] == "year average") & (len(payments) > 0)].iterrows():
+        checks.append(f"{h['ticker']}: dividends not fully matched to dated wallet payments "
+                      f"(net differs by {h['wallet_residual']:.2f} {h['currency']}); year average rate used.")
+    mixed = payments.merge(holdings[["ticker", "market", "portfolio", "currency"]],
+                           on=["ticker", "market", "portfolio"], suffixes=("", "_holding"))
+    for t in sorted(set(mixed.loc[mixed["currency"] != mixed["currency_holding"], "ticker"])):
+        checks.append(f"{t}: dividends paid in a different currency from the holding; converted as the holding's.")
+
     over_treaty = overseas[overseas["foreign_wht_nzd"] > overseas["creditable_wht_nzd"] + 0.005]
     for _, h in over_treaty.iterrows():
         checks.append(f"{h['ticker']}: withholding {h['foreign_wht_nzd']:.2f} NZD is above {TREATY_WHT_RATE:.0%} of "
-                      f"dividends; credit limited to {h['creditable_wht_nzd']:.2f}. Check the distribution "
-                      "statement (dividend currency, W-8BEN) and reclaim any excess abroad.")
+                      f"dividends; credit limited to {h['creditable_wht_nzd']:.2f}. Check the treaty rate was "
+                      "applied (W-8BEN) and reclaim any excess abroad.")
 
     # --- 8. Tax and credits -------------------------------------------------
     taxable = round(fif_income + other_foreign["dividends_nzd"].sum(), 2)
@@ -145,7 +158,7 @@ def run(year: int, other_income: float, other_fif_cost: float = 0.0, regime: str
     overseas["credit_nzd"] = tax.credits
 
     return YearResult(year, other_income, "FIF" if regime == "fif" else "Below threshold", reason,
-                      threshold, fif, ledger, qs, fdr_result, cv_result, cv_raw, method, fif_income,
+                      threshold, fif, ledger, dated, qs, fdr_result, cv_result, cv_raw, method, fif_income,
                       overseas, tax, sources, list(dict.fromkeys(checks)))
 
 

@@ -5,11 +5,20 @@ Holdings (one row per security per portfolio, local currency unless noted):
     open_units, close_units, peak_units, units_bought, units_sold,
     units_ca_in, units_ca_out, units_split_adj,
     open_value, close_value, dividends (gross, before withholding),
-    wht_nz_nzd, wht_us_usd, wht_au_aud, wht_foreign_usd, broker_fif_flag
+    wht_us, wht_au, wht_foreign (all in the holding's currency), wht_nz_nzd,
+    broker_fif_flag
 
 Trades (one row per trade):
     trade_id, timestamp_utc, date_nz, ticker, name, market, portfolio,
     side (BUY/SELL), quantity, price, currency, amount, fee
+
+Dividend payments (one row per payment; empty if no wallet report):
+    date_nz, ticker, market, portfolio, currency, net (cash received, after
+    foreign withholding and NZ RWT)
+
+Sharesies labels its withholding columns USD/AUD, but the amounts are in the
+holding's own currency: for every holding in 2025-26, gross dividends less
+all withholding equals the wallet's net payments in that currency.
 
 A new broker (e.g. IBKR) only needs a loader producing these same tables.
 """
@@ -39,9 +48,9 @@ HOLDINGS_COLUMNS = {
     "Ending investment dollar value": "close_value",
     "Dividends and distributions": "dividends",
     "NZ withholding tax (NZD)": "wht_nz_nzd",
-    "US withholding tax (USD)": "wht_us_usd",
-    "AU withholding tax (AUD)": "wht_au_aud",
-    "Foreign withholding tax (USD)": "wht_foreign_usd",
+    "US withholding tax (USD)": "wht_us",
+    "AU withholding tax (AUD)": "wht_au",
+    "Foreign withholding tax (USD)": "wht_foreign",
     "Is FIF": "broker_fif_flag",
 }
 HOLDINGS_TEXT = {"ticker", "name", "market", "currency", "portfolio", "broker_fif_flag"}
@@ -62,6 +71,15 @@ TRADE_COLUMNS = {
 }
 TRADE_NUMERIC = ["quantity", "price", "amount", "fee"]
 
+WALLET_COLUMNS = {
+    "Date": "date_raw",
+    "Transaction type": "type",
+    "Description": "description",
+    "Amount": "net",
+    "Currency": "currency",
+}
+DIVIDEND_PREFIX = "Dividend payout for "
+
 UNIT_TOLERANCE = 1e-5
 
 
@@ -71,6 +89,7 @@ class BrokerYear:
     year: int
     holdings: pd.DataFrame
     trades: pd.DataFrame
+    payments: pd.DataFrame
     sources: list[Path]
     checks: list[str] = field(default_factory=list)
 
@@ -167,6 +186,64 @@ def load_trades(year: int) -> tuple[pd.DataFrame, Path]:
     return df.reset_index(drop=True), path
 
 
+def _known_names() -> pd.DataFrame:
+    """Every (name, ticker, market, portfolio) used in any holdings or trade report on disk.
+
+    Sharesies doesn't name an investment consistently across its reports
+    (e.g. 'Vanguard 500 Index Fund;ETF' vs 'Vanguard S&P 500 ETF'), so the
+    wallet's names are matched against all of them.
+    """
+    frames = []
+    for f in SHARESIES_DIR.glob("investment-holdings-report_*.csv"):
+        frames.append(pd.read_csv(f, dtype=str, keep_default_na=False)[
+            ["Investment name", "Investment ticker symbol", "Exchange", "Portfolio"]].set_axis(
+            ["name", "ticker", "market", "portfolio"], axis=1))
+    for f in SHARESIES_DIR.glob("transaction-report_*.csv"):
+        frames.append(pd.read_csv(f, dtype=str, keep_default_na=False)[
+            ["Instrument name", "Instrument code", "Market code", "Portfolio"]].set_axis(
+            ["name", "ticker", "market", "portfolio"], axis=1))
+    return pd.concat(frames).apply(lambda c: c.str.strip()).drop_duplicates()
+
+
+def load_payments(year: int, holdings: pd.DataFrame) -> tuple[pd.DataFrame, Path | None, list[str]]:
+    """Dated dividend payments from the wallet report, matched to holdings by name.
+
+    Wallet times are NZ local (a buy order appears ~25 min before the UTC
+    trade time). Older payments described only as 'Dividend' can't be
+    attributed to a holding and are left out.
+    """
+    columns = ["date_nz", "ticker", "market", "portfolio", "currency", "net"]
+    path = report_path("wallet_report", year)
+    if not path.exists():
+        return pd.DataFrame(columns=columns), None, [
+            f"No wallet report for {year}: dividends converted at the year's average rate."]
+
+    df = _read_csv(path, WALLET_COLUMNS)
+    df = df[df["type"] == "Dividend"].copy()
+    _to_number(df, ["net"], path.name)
+    df["date_nz"] = pd.to_datetime(df["date_raw"], errors="coerce").dt.normalize()
+    if df["date_nz"].isna().any():
+        raise InputError(f"{path.name}: unparseable date(s) {df.loc[df['date_nz'].isna(), 'date_raw'].head(3).tolist()}")
+    df["currency"] = df["currency"].str.upper()
+
+    checks = []
+    unnamed = ~df["description"].str.startswith(DIVIDEND_PREFIX)
+    if unnamed.any():
+        checks.append(f"{unnamed.sum()} wallet dividend(s) don't name the investment; those holdings use the "
+                      "year's average rate.")
+    df = df[~unnamed]
+    df["name"] = df["description"].str.removeprefix(DIVIDEND_PREFIX)
+
+    key = ["ticker", "market", "portfolio"]
+    by_name = _known_names().drop_duplicates("name", keep=False).set_index("name")[key]
+    df = df.join(by_name, on="name")
+    held = set(holdings[key].itertuples(index=False, name=None))
+    df.loc[[k not in held for k in df[key].itertuples(index=False, name=None)], key] = None
+    for name in sorted(set(df.loc[df["ticker"].isna(), "name"])):
+        checks.append(f"Wallet dividend from '{name}' doesn't match exactly one holding; left out.")
+    return df.dropna(subset=["ticker"])[columns].reset_index(drop=True), path, checks
+
+
 # ---------------------------------------------------------------------------
 # Consistency checks (reported, not fatal)
 # ---------------------------------------------------------------------------
@@ -213,4 +290,6 @@ def _check(holdings: pd.DataFrame, trades: pd.DataFrame) -> list[str]:
 def load_year(year: int) -> BrokerYear:
     holdings, h_path = load_holdings(year)
     trades, t_path = load_trades(year)
-    return BrokerYear(year, holdings, trades, [h_path, t_path], _check(holdings, trades))
+    payments, w_path, w_checks = load_payments(year, holdings)
+    sources = [h_path, t_path] + ([w_path] if w_path else [])
+    return BrokerYear(year, holdings, trades, payments, sources, _check(holdings, trades) + w_checks)

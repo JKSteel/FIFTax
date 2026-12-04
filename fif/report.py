@@ -46,7 +46,8 @@ def _summary_rows(r) -> list[tuple[str, object]]:
         ("FX", "RBNZ B1 daily; weekends/holidays take the previous business day"),
         ("Opening value", "FDR at 1 April rate; CV at previous 31 March rate"),
         ("Trades", "Rate on NZ trade date; buys incl. fee, sales net of fee"),
-        ("Dividends / withholding", "Annual totals at the tax-year average rate (no payment dates)"),
+        ("Dividends / withholding", "Rate on each payment date (wallet report), gross allocated pro rata to "
+                                    "net cash; year average rate where payments can't be dated"),
         ("Foreign tax credit", "Per holding: min(withholding up to 15% of dividends, average rate x that holding's income)"),
         ("NZ RWT", "Normally prefilled in myIR from the broker; claim it once"),
     ]
@@ -103,7 +104,7 @@ def write_workbook(r, output_dir, overwrite: bool = False) -> Path:
     valuations = r.fif[[
         "ticker", "name", "market", "currency", "fif_basis",
         "open_value", "open_fdr_nzd", "open_cv_nzd", "close_value", "close_nzd",
-        "purchases_nzd", "sales_nzd", "dividends_nzd",
+        "purchases_nzd", "sales_nzd", "dividends_nzd", "dividend_fx",
     ]].assign(fdr_nzd=r.fdr.per_fif, cv_contribution_nzd=r.cv.per_fif)
 
     credits = r.overseas[[
@@ -124,6 +125,8 @@ def write_workbook(r, output_dir, overwrite: bool = False) -> Path:
         "Valuations": valuations,
         "Income and credits": credits,
         "Quick sales": quick,
+        "Dividends": r.dividends if not r.dividends.empty else pd.DataFrame(
+            {"Dividends": ["No dated dividend payments (no wallet report, or none named)."]}),
         "Threshold": r.threshold.events,
         "Ledger": ledger,
         "Checks": checks,

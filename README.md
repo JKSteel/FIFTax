@@ -14,25 +14,33 @@ step lives in its own module under `fif/`.
 
 | Step | Module | What happens |
 | --- | --- | --- |
-| 1. Load | `sharesies.py`, `rates.py` | Reads the broker reports for this and all earlier years, plus RBNZ daily rates. Validates and cross-checks them (units reconcile, trades match holdings, no duplicate trades). |
+| 1. Load | `sharesies.py`, `rates.py` | Reads the broker reports for this and all earlier years, the dated dividend payments from the wallet report, and RBNZ daily rates. Validates and cross-checks them (units reconcile, trades match holdings, no duplicate trades). |
 | 2. Classify | `classify.py` | Decides which holdings are FIF interests: the broker's flag, overridden by your own decisions in `data/classifications.csv`. |
 | 3. Threshold | `threshold.py` | Rebuilds the cost of your FIF interests from the full trade history. FIF rules apply if it was over $50,000 at any time in the year. |
 | 4. Value | `ledger.py`, `methods.py` | Converts trades, values, dividends and withholding to NZD. |
-| 5. FDR | `methods.py` | 5% of opening value, plus a quick sale adjustment for shares bought and sold in the same year. |
+| 5. FDR | `methods.py` | 5% of opening value, plus a quick sale adjustment for shares bought and sold in the same year (EX 52(6)–(14): portfolio totals, LIFO, dividends while held). |
 | 6. CV | `methods.py` | (closing + sales + dividends) − (opening + purchases), floored at zero. |
 | 7. Choose | `fif_tax.py` | Over the threshold: the lower of FDR and CV. Under it: FIF rules don't apply and the foreign dividends are the taxable income. |
 | 8. Tax | `tax.py` | Foreign tax credit, capped per holding at your average tax rate × that holding's income and at the 15% treaty rate. NZ RWT the broker already deducted is shown separately. |
-| Output | `report.py` | Terminal summary plus a workbook with these sheets: Summary, Valuations, Income and credits, Quick sales, Threshold, Ledger, Checks, Provenance. |
+| Output | `report.py` | Terminal summary plus a workbook with these sheets: Summary, Valuations, Income and credits, Quick sales, Dividends, Threshold, Ledger, Checks, Provenance. |
 
 Exchange rates: FDR opening values at the 1 April rate, CV opening values at
 the previous 31 March rate, closing values at 31 March, and trades on their
-NZ trade date. Sharesies reports dividends only as annual totals, so
-dividends and withholding use the year's average rate.
+NZ trade date. Dividends and withholding use the rate on each payment date
+from the wallet report. Each payment's share of the year's gross dividend is
+in proportion to the net cash it paid. A holding whose wallet payments don't
+add up to its gross less withholding and RWT falls back to the year's average
+rate; this is the case for payments before about December 2023, which don't
+name the investment.
+
+Sharesies labels its withholding columns USD and AUD, but the amounts are in
+the holding's own currency.
 
 ## Inputs (private, not committed)
 
 - `incomeReports/Sharesies/investment-holdings-report_<yyyy>-04-01_<yyyy>-03-31.csv`
 - `incomeReports/Sharesies/transaction-report_<yyyy>-04-01_<yyyy>-03-31.csv`
+- `incomeReports/Sharesies/wallet_report_<yyyy>-04-01_<yyyy>-03-31.csv` (optional; dividend payment dates)
 - `data/hb1-daily.xlsx`: RBNZ B1 daily exchange rates
   ([download](https://www.rbnz.govt.nz/statistics/series/exchange-and-interest-rates/exchange-rates-and-the-trade-weighted-index))
 - `data/classifications.csv` (optional): your FIF decisions with evidence, by year:
@@ -96,6 +104,7 @@ There is one command, `fif_tax.py`. Run it from the repo folder with the venv's 
 | --- | --- | --- |
 | Holdings and transaction reports for the chosen year | Yes | Everything. The run stops if either is missing. |
 | Reports for every earlier year | For the threshold | Rebuilding the cost of your FIF interests from your first trade onwards. A missing year shows up as a warning on the Checks sheet. |
+| Wallet report for the chosen year | No | Dividend payment dates, used for exchange rates and quick-sale dividends. Without it, dividends use the year's average rate. |
 | `data/hb1-daily.xlsx` | Yes | Exchange rates. It must cover the year up to 31 March. |
 | `data/classifications.csv` | No | Your FIF decisions, which override the broker's flag. |
 
@@ -108,12 +117,13 @@ There is one command, `fif_tax.py`. Run it from the repo folder with the venv's 
 | Sheet | Contents |
 | --- | --- |
 | Summary | The terminal figures, plus the assumptions used. |
-| Valuations | One row per FIF holding: opening value (at the 1 April and prior 31 March rates), closing value, purchases, sales, dividends, and its FDR and CV amounts. |
+| Valuations | One row per FIF holding: opening value (at the 1 April and prior 31 March rates), closing value, purchases, sales, dividends (and whether they were converted at payment dates or the year average), and its FDR and CV amounts. |
 | Income and credits | One row per holding with overseas income: income under the chosen method, dividends, foreign withholding, creditable withholding, credit allowed, NZ RWT. |
-| Quick sales | Peak holding amount and actual gain for each FIF bought and sold in the year. |
+| Quick sales | For each FIF bought and sold in the year: peak holding amount, quick-sold units (LIFO), proceeds, dividends while held, and gain. |
+| Dividends | Each dated dividend payment: net cash, exchange rate, and its share of the gross dividend and withholding in NZD. |
 | Threshold | The running total cost of your FIF interests through the year. |
 | Ledger | Every trade with its exchange rate and NZD cash flow, flagged as FIF or not. |
-| Checks | Anything that needs a human look: unreconciled units, corporate actions, withholding above the treaty rate, missing history. |
+| Checks | Anything that needs a human look: unreconciled units, corporate actions, withholding above the treaty rate, dividends that couldn't be dated, missing history. |
 | Provenance | Code version, run time, and hashes of the input files. |
 
 **Errors:** missing or malformed inputs stop the run with `ERROR: ...` and exit code 1. Nothing is written in that case.
