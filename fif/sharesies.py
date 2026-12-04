@@ -186,6 +186,12 @@ def load_trades(year: int) -> tuple[pd.DataFrame, Path]:
     return df.reset_index(drop=True), path
 
 
+def name_sources() -> list[Path]:
+    """The reports _known_names reads, for the provenance record."""
+    return sorted(SHARESIES_DIR.glob("investment-holdings-report_*.csv")) + sorted(
+        SHARESIES_DIR.glob("transaction-report_*.csv"))
+
+
 def _known_names() -> pd.DataFrame:
     """Every (name, ticker, market, portfolio) used in any holdings or trade report on disk.
 
@@ -194,13 +200,11 @@ def _known_names() -> pd.DataFrame:
     wallet's names are matched against all of them.
     """
     frames = []
-    for f in SHARESIES_DIR.glob("investment-holdings-report_*.csv"):
-        frames.append(pd.read_csv(f, dtype=str, keep_default_na=False)[
-            ["Investment name", "Investment ticker symbol", "Exchange", "Portfolio"]].set_axis(
-            ["name", "ticker", "market", "portfolio"], axis=1))
-    for f in SHARESIES_DIR.glob("transaction-report_*.csv"):
-        frames.append(pd.read_csv(f, dtype=str, keep_default_na=False)[
-            ["Instrument name", "Instrument code", "Market code", "Portfolio"]].set_axis(
+    for f in name_sources():
+        cols = (["Investment name", "Investment ticker symbol", "Exchange", "Portfolio"]
+                if f.name.startswith("investment-holdings") else
+                ["Instrument name", "Instrument code", "Market code", "Portfolio"])
+        frames.append(pd.read_csv(f, dtype=str, keep_default_na=False)[cols].set_axis(
             ["name", "ticker", "market", "portfolio"], axis=1))
     return pd.concat(frames).apply(lambda c: c.str.strip()).drop_duplicates()
 

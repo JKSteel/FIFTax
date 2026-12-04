@@ -3,13 +3,16 @@
 FIF rules apply to an individual for a year unless the total cost of their
 FIF interests was $50,000 or less at ALL times in that year. Cost here is
 rebuilt from the full trade history: purchases add their NZD cost incl.
-brokerage, sales remove the average cost of the shares sold.
+brokerage; sales remove the cost of the parcels sold, first in first out
+(EX 68(1)(a), (2): FIFO where the parcel sold can't be specifically identified).
+The same security is pooled across portfolios, as one owner's interest.
 
 Limits: only the broker history on disk is seen (add holdings elsewhere with
---other-fif-cost), and shares received by corporate action carry no cost.
+--other-fif-cost), and shares received by corporate action carry no cost
+(GC 4 would deem them acquired at market value).
 """
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 
 import pandas as pd
@@ -35,25 +38,41 @@ class ThresholdResult:
         return self.total_peak > THRESHOLD_NZD
 
 
+def _sell_fifo(parcels: deque, quantity: float) -> tuple[float, float]:
+    """Remove `quantity` units from the oldest parcels. Returns (cost removed, units without a parcel)."""
+    removed, remaining = 0.0, quantity
+    while remaining > 1e-9 and parcels:
+        units, cost = parcels[0]
+        take = min(units, remaining)
+        removed += cost * take / units
+        remaining -= take
+        if units - take <= 1e-9:
+            parcels.popleft()
+        else:
+            parcels[0] = [units - take, cost * (units - take) / units]
+    return removed, max(0.0, remaining)
+
+
 def cost_history(years: dict[int, tuple[pd.DataFrame, pd.DataFrame]], target_year: int,
                  other_cost: float) -> ThresholdResult:
     """years: {year: (classified holdings, NZD ledger)} for every year up to target_year."""
-    units = defaultdict(float)
-    cost = defaultdict(float)
+    parcels = defaultdict(deque)      # (ticker, market) -> [[units, NZD cost], ...] oldest first
     notes = []
 
     first = min(years)
-    opening_units = years[first][0]["open_units"].sum()
-    if opening_units > 0:
+    if years[first][0]["open_units"].sum() > 0:
         notes.append(f"Holdings already existed at 1 April {first - 1}; their cost is unknown "
                      "and excluded, so the peak cost is understated.")
+
+    def cost(key) -> float:
+        return sum(c for _, c in parcels[key])
 
     for year in sorted(y for y in years if y <= target_year):
         holdings, ledger = years[year]
         fif_keys = set(holdings.loc[holdings["is_fif"], ["ticker", "market"]].itertuples(index=False, name=None))
 
         def fif_total() -> float:
-            return sum(c for k, c in cost.items() if k in fif_keys)
+            return sum(cost(k) for k in fif_keys)
 
         rows = [{"Date": pd.Timestamp(year - 1, 4, 1), "Event": "Opening", "Ticker": "",
                  "Units": None, "Cost change (NZD)": None, "Total FIF cost (NZD)": fif_total()}]
@@ -61,16 +80,13 @@ def cost_history(years: dict[int, tuple[pd.DataFrame, pd.DataFrame]], target_yea
             key = (t["ticker"], t["market"])
             if t["side"] == "BUY":
                 change = t["net_nzd"]
-                units[key] += t["quantity"]
+                parcels[key].append([t["quantity"], t["net_nzd"]])
             else:
-                held = units[key]
-                sold = min(t["quantity"], held)
-                change = -cost[key] * sold / held if held > 0 else 0.0
-                if t["quantity"] - held > 1e-6 and key in fif_keys and year == target_year:
+                removed, excess = _sell_fifo(parcels[key], t["quantity"])
+                change = -removed
+                if excess > 1e-6 and key in fif_keys and year == target_year:
                     notes.append(f"{t['ticker']} sale on {t['date_nz']:%d %b %Y} exceeds units with a "
                                  "known cost (corporate action or earlier holding); no cost removed for the excess.")
-                units[key] = held - sold
-            cost[key] += change
             if key in fif_keys:
                 rows.append({"Date": t["date_nz"], "Event": t["side"], "Ticker": t["ticker"],
                              "Units": t["quantity"], "Cost change (NZD)": change,

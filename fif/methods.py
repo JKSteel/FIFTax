@@ -124,39 +124,59 @@ def quick_sales(fif: pd.DataFrame, ledger: pd.DataFrame, dated: pd.DataFrame) ->
     The adjustment is the lesser of the TOTAL peak amounts and the TOTAL
     gains, a negative total gain counting as zero (7).
 
+    A security held in several portfolios is one interest of one owner, so its
+    trades are pooled before peaks and LIFO matching.
+
     Not modelled: share reorganisations (splits etc.), which switch the peak
     differential and average cost to EX 54 - these are flagged instead.
     """
     rows, notes = [], []
-    for _, h in fif.iterrows():
-        acquired_otherwise = h["units_ca_in"] > 0 or h["units_sold"] > h["open_units"] + h["units_bought"] + 1e-6
-        if acquired_otherwise and h["units_sold"] > 0:
-            notes.append(f"{h['ticker']}: shares acquired other than by purchase (e.g. spin-off) and sold "
-                         "in the year. A spin-off is not a share reorganisation (YA 1), so this is a quick sale "
-                         "of shares acquired for no expenditure: peak holding amount 0, but its gain adds to "
-                         "the total gain if other FIFs have quick sales this year - not modelled, check by hand.")
-        if h["units_bought"] <= 0 or h["units_sold"] <= 0:
+    for (ticker, market), g in fif.groupby(["ticker", "market"], sort=False):
+        units = g[["open_units", "close_units", "units_bought", "units_sold", "units_ca_in",
+                   "units_split_adj", "dividends"]].sum()
+        acquired_otherwise = units["units_ca_in"] > 0 or units["units_sold"] > units["open_units"] + units["units_bought"] + 1e-6
+        if acquired_otherwise and units["units_sold"] > 0:
+            notes.append(f"{ticker}: shares acquired other than by purchase (e.g. spin-off) and sold in the "
+                         "year. GC 4 treats them as acquired at market value, so this is a quick sale with a "
+                         "peak holding amount and gain based on that value - not modelled, check by hand.")
+        if units["units_bought"] <= 0 or units["units_sold"] <= 0:
             continue
-        if h["units_split_adj"] != 0:
-            notes.append(f"{h['ticker']}: share reorganisation in a quick-sale year - EX 54 equivalent "
+        if units["units_split_adj"] != 0:
+            notes.append(f"{ticker}: share reorganisation in a quick-sale year - EX 54 equivalent "
                          "shareholdings apply and are not modelled; check by hand.")
 
-        mine = lambda df: df[(df["ticker"] == h["ticker"]) & (df["market"] == h["market"])
-                             & (df["portfolio"] == h["portfolio"])]
-        trades, payments = mine(ledger), mine(dated)
+        trades = ledger[(ledger["ticker"] == ticker) & (ledger["market"] == market)].sort_values(
+            "timestamp_utc", kind="stable")
+        payments = dated[(dated["ticker"] == ticker) & (dated["market"] == market)]
+        # Dated payments are only trusted where the wallet reconciled to the annual gross.
+        undated = g["dividend_fx"] == "year average"
+        if undated.any():
+            notes.append(f"{ticker}: dividends couldn't all be dated, so the quick sale gain leaves them out; "
+                         "check by hand whether any were paid while quick-sold shares were held.")
+            payments = payments.iloc[0:0]
+
+        if len(g) == 1:
+            peak_units = g["peak_units"].iloc[0]
+        else:
+            signed = trades["quantity"].where(trades["side"] == "BUY", -trades["quantity"])
+            peak_units = max(units["open_units"], units["open_units"] + signed.cumsum().max())
+            notes.append(f"{ticker}: held in {len(g)} portfolios; quick sale pooled across them, with the "
+                         "peak holding rebuilt from trades.")
+
         buys = trades[trades["side"] == "BUY"]
         avg_cost = buys["net_nzd"].sum() / buys["quantity"].sum()
-        differential = max(0.0, h["peak_units"] - max(h["open_units"], h["close_units"]))
+        differential = max(0.0, peak_units - max(units["open_units"], units["close_units"]))
 
         slices = _lifo_slices(trades)
-        per_unit = _dividend_per_unit(payments, trades, h["open_units"])
+        per_unit = _dividend_per_unit(payments, trades, units["open_units"])
         proceeds = sum(s["proceeds"] for s in slices)
         dividends = sum(s["units"] * per_unit[(per_unit.index > s["acquired"]) & (per_unit.index <= s["sold"])].sum()
                         for s in slices)
         matched_units = sum(s["units"] for s in slices)
 
         rows.append({
-            "Ticker": h["ticker"],
+            "Ticker": ticker,
+            "Market": market,
             "Peak holding differential (units)": differential,
             "Average cost of year's purchases (NZD/unit)": avg_cost,
             "Peak holding amount (NZD)": FDR_RATE * differential * avg_cost,
@@ -223,10 +243,16 @@ def fdr(fif: pd.DataFrame, qs: QuickSaleResult) -> MethodResult:
     base = round(FDR_RATE * fif["open_fdr_nzd"].sum(), 2)
     per_fif = FDR_RATE * fif["open_fdr_nzd"]
 
-    # Attribute the quick sale adjustment to FIFs pro rata to their peak amounts.
+    # Attribute the quick sale adjustment to FIFs pro rata to their peak amounts;
+    # a security in several portfolios splits its share by units bought.
     if qs.adjustment > 0:
-        peaks = qs.detail.set_index("Ticker")["Peak holding amount (NZD)"]
-        per_fif = per_fif + qs.adjustment * fif["ticker"].map(peaks).fillna(0.0) / peaks.sum()
+        peaks = qs.detail.set_index(["Ticker", "Market"])["Peak holding amount (NZD)"]
+        keys = pd.MultiIndex.from_frame(fif[["ticker", "market"]])
+        group_peak = pd.Series(peaks.reindex(keys, fill_value=0.0).to_numpy(), index=fif.index)
+        bought = fif["units_bought"].clip(lower=0.0)
+        bought_total = bought.groupby([fif["ticker"], fif["market"]]).transform("sum")
+        weight = (bought / bought_total).where(bought_total > 0, 0.0)
+        per_fif = per_fif + qs.adjustment * group_peak * weight / peaks.sum()
     return MethodResult(round(base + qs.adjustment, 2), per_fif)
 
 

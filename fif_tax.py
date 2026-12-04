@@ -28,14 +28,14 @@ import pandas as pd
 
 from fif import report
 from fif.classify import classify, load_decisions
-from fif.config import (OUTPUT_DIR, RBNZ_FILE, TAX_BRACKETS, THRESHOLD_NZD, TREATY_WHT_RATE,
-                        InputError)
+from fif.config import (CLASSIFICATIONS_FILE, OUTPUT_DIR, RBNZ_FILE, TAX_BRACKETS, THRESHOLD_NZD,
+                        TREATY_WHT_RATE, InputError)
 from fif.ledger import build_ledger
 from fif.methods import (MethodResult, QuickSaleResult, add_dividends, cv, dividend_payments, fdr,
                          quick_sales, value_holdings)
 from fif.rates import RbnzRates
-from fif.sharesies import available_years, load_year
-from fif.tax import TaxResult, assess
+from fif.sharesies import available_years, load_year, name_sources
+from fif.tax import TaxResult, assess, net_segments
 from fif.threshold import ThresholdResult, cost_history
 
 
@@ -82,6 +82,12 @@ def run(year: int, other_income: float, other_fif_cost: float = 0.0, regime: str
 
     # --- 2. Classify every year up to this one (the threshold needs the history)
     history, checks, sources = {}, [], [rates.path]
+    if CLASSIFICATIONS_FILE.exists():
+        sources.append(CLASSIFICATIONS_FILE)
+    gaps = [y for y in range(min(years), year) if y not in years]
+    if gaps:
+        checks.append(f"Threshold history has no reports at all for {', '.join(map(str, gaps))}; "
+                      "trades in those years are missing from the cost.")
     for y in (y for y in years if y <= year):
         if years[y]:
             checks.append(f"Threshold history skips {y}: missing {', '.join(years[y])}.")
@@ -89,10 +95,12 @@ def run(year: int, other_income: float, other_fif_cost: float = 0.0, regime: str
         data = load_year(y)
         holdings = classify(data.holdings, y, decisions)
         history[y] = (holdings, build_ledger(data.trades, holdings, rates))
+        sources += data.sources
         if y == year:
             checks += data.checks
-            sources += data.sources
             payments = data.payments
+    # Wallet names are matched against every holdings and trade report on disk.
+    sources += name_sources()
     holdings, ledger = history[year]
     dated = dividend_payments(holdings, payments, rates)
 
@@ -105,6 +113,9 @@ def run(year: int, other_income: float, other_fif_cost: float = 0.0, regime: str
                   f"{'exceeded' if threshold.fif_applies else 'stayed within'} ${THRESHOLD_NZD:,}")
     else:
         reason = "Set by --regime"
+        if regime == "exempt" and threshold.fif_applies:
+            checks.insert(0, f"--regime exempt, but the rebuilt peak FIF cost was ${threshold.total_peak:,.0f} "
+                             f"(over ${THRESHOLD_NZD:,}). Don't file this unless that cost is shown to be wrong.")
 
     # --- 4. Value FIF holdings in NZD ---------------------------------------
     fif = value_holdings(holdings, ledger, dated, rates, year)
@@ -123,7 +134,8 @@ def run(year: int, other_income: float, other_fif_cost: float = 0.0, regime: str
     # --- 7. Choose ------------------------------------------------------------
     if regime == "fif":
         method, chosen = ("FDR", fdr_result) if fdr_result.income <= cv_result.income else ("CV", cv_result)
-        fif_income, fif_per_holding = chosen.income, chosen.per_fif
+        fif_income = chosen.income
+        fif_per_holding = net_segments(chosen.per_fif, fif_income)
     else:
         # Not under the FIF rules: the dividends themselves are the income.
         method = "Dividends"
@@ -159,7 +171,7 @@ def run(year: int, other_income: float, other_fif_cost: float = 0.0, regime: str
 
     return YearResult(year, other_income, "FIF" if regime == "fif" else "Below threshold", reason,
                       threshold, fif, ledger, dated, qs, fdr_result, cv_result, cv_raw, method, fif_income,
-                      overseas, tax, sources, list(dict.fromkeys(checks)))
+                      overseas, tax, list(dict.fromkeys(sources)), list(dict.fromkeys(checks)))
 
 
 def main() -> None:

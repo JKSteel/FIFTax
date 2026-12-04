@@ -16,12 +16,12 @@ step lives in its own module under `fif/`.
 | --- | --- | --- |
 | 1. Load | `sharesies.py`, `rates.py` | Reads the broker reports for this and all earlier years, the dated dividend payments from the wallet report, and RBNZ daily rates. Validates and cross-checks them (units reconcile, trades match holdings, no duplicate trades). |
 | 2. Classify | `classify.py` | Decides which holdings are FIF interests: the broker's flag, overridden by your own decisions in `data/classifications.csv`. |
-| 3. Threshold | `threshold.py` | Rebuilds the cost of your FIF interests from the full trade history. FIF rules apply if it was over $50,000 at any time in the year. |
+| 3. Threshold | `threshold.py` | Rebuilds the cost of your FIF interests from the full trade history, removing sold parcels first in first out (EX 68(2)). FIF rules apply if it was over $50,000 at any time in the year. |
 | 4. Value | `ledger.py`, `methods.py` | Converts trades, values, dividends and withholding to NZD. |
-| 5. FDR | `methods.py` | 5% of opening value, plus a quick sale adjustment for shares bought and sold in the same year (EX 52(6)–(14): portfolio totals, LIFO, dividends while held). |
+| 5. FDR | `methods.py` | 5% of opening value, plus a quick sale adjustment for shares bought and sold in the same year (EX 52(6)–(14): portfolio totals, LIFO, dividends while held). A security held in several portfolios is pooled. |
 | 6. CV | `methods.py` | (closing + sales + dividends) − (opening + purchases), floored at zero. |
 | 7. Choose | `fif_tax.py` | Over the threshold: the lower of FDR and CV. Under it: FIF rules don't apply and the foreign dividends are the taxable income. |
-| 8. Tax | `tax.py` | Foreign tax credit, capped per holding at your average tax rate × that holding's income and at the 15% treaty rate. NZ RWT the broker already deducted is shown separately. |
+| 8. Tax | `tax.py` | Foreign tax credit, capped per holding at your average tax rate × that holding's income (after any CV losses on other FIFs, LJ 5) and at the 15% treaty rate. NZ RWT the broker already deducted is shown separately. |
 | Output | `report.py` | Terminal summary plus a workbook with these sheets: Summary, Valuations, Income and credits, Quick sales, Dividends, Threshold, Ledger, Checks, Provenance. |
 
 Exchange rates: FDR opening values at the 1 April rate, CV opening values at
@@ -94,7 +94,7 @@ There is one command, `fif_tax.py`. Run it from the repo folder with the venv's 
 | `--year` | year, e.g. `2026` | latest year with reports | Tax year ending 31 March of that year, so `2026` is 1 April 2025 – 31 March 2026. |
 | `--other-income` | NZD amount | prompted for | All your other taxable income for the year (salary, interest, etc.). It sets the tax rate and the cap on foreign tax credits. FIF income itself doesn't depend on it. |
 | `--other-fif-cost` | NZD amount | `0` | Peak cost of FIF interests held outside these reports (other brokers). It's added to the rebuilt cost for the $50,000 test. |
-| `--regime` | `auto`, `fif`, `exempt` | `auto` | `auto` applies the FIF rules only if the $50,000 threshold was crossed. `fif` opts in below the threshold. `exempt` forces the non-FIF treatment, where foreign dividends are the income. |
+| `--regime` | `auto`, `fif`, `exempt` | `auto` | `auto` applies the FIF rules only if the $50,000 threshold was crossed. `fif` opts in below the threshold. `exempt` forces the non-FIF treatment, where foreign dividends are the income; it warns if the rebuilt cost was over the threshold. |
 | `--output-dir` | folder | `tax` | Where to write the workbook. Created if it doesn't exist. |
 | `--overwrite` | none | off | Replace an existing workbook. Without it the run stops rather than overwrite, so a filed version is safe. |
 
@@ -103,7 +103,7 @@ There is one command, `fif_tax.py`. Run it from the repo folder with the venv's 
 | File | Needed | Used for |
 | --- | --- | --- |
 | Holdings and transaction reports for the chosen year | Yes | Everything. The run stops if either is missing. |
-| Reports for every earlier year | For the threshold | Rebuilding the cost of your FIF interests from your first trade onwards. A missing year shows up as a warning on the Checks sheet. |
+| Reports for every earlier year | For the threshold | Rebuilding the cost of your FIF interests from your first trade onwards. A missing year, or a missing report within a year, shows up as a warning on the Checks sheet. |
 | Wallet report for the chosen year | No | Dividend payment dates, used for exchange rates and quick-sale dividends. Without it, dividends use the year's average rate. |
 | `data/hb1-daily.xlsx` | Yes | Exchange rates. It must cover the year up to 31 March. |
 | `data/classifications.csv` | No | Your FIF decisions, which override the broker's flag. |
@@ -124,7 +124,7 @@ There is one command, `fif_tax.py`. Run it from the repo folder with the venv's 
 | Threshold | The running total cost of your FIF interests through the year. |
 | Ledger | Every trade with its exchange rate and NZD cash flow, flagged as FIF or not. |
 | Checks | Anything that needs a human look: unreconciled units, corporate actions, withholding above the treaty rate, dividends that couldn't be dated, missing history. |
-| Provenance | Code version, run time, and hashes of the input files. |
+| Provenance | Code version, run time, and hashes of every input file read: rates, classifications, and all broker reports (earlier years feed the threshold and name matching). |
 
 **Errors:** missing or malformed inputs stop the run with `ERROR: ...` and exit code 1. Nothing is written in that case.
 

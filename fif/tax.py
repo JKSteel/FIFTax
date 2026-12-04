@@ -15,6 +15,13 @@ def progressive_tax(income: float, brackets: list[tuple[float, float]]) -> float
     return tax
 
 
+def net_segments(per_fif: pd.Series, total: float) -> pd.Series:
+    """FIF income per FIF after losses: one FIF's CV loss reduces the others'
+    income (LJ 5(4)-(4B)), pro rata, so the segments add up to the income taxed."""
+    gains = per_fif.clip(lower=0.0)
+    return gains * (total / gains.sum()) if gains.sum() > 0 else gains * 0.0
+
+
 @dataclass
 class TaxResult:
     taxable: float             # the overseas income being declared
